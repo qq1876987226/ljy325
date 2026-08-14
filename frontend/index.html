@@ -1,0 +1,139 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>syswatch</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <main id="app">
+    <header id="topbar">
+      <button id="settings-btn" class="icon-btn" title="设置">设置</button>
+      <button id="toc-btn" class="icon-btn" title="目录">目录</button>
+      <span id="title" class="dim" data-tauri-drag-region>syswatch</span>
+      <div id="window-controls">
+        <button id="min-btn" class="icon-btn" title="最小化">—</button>
+        <button id="close-btn" class="icon-btn" title="关闭">×</button>
+      </div>
+    </header>
+
+    <div id="settings-panel" class="hidden">
+      <div class="panel-head">
+        <span>设置</span>
+        <button id="settings-close" class="icon-btn">×</button>
+      </div>
+
+      <div class="row">
+        <label>字号</label>
+        <input type="range" id="font-size" min="12" max="48" step="1" />
+        <span id="font-size-val" class="val">18px</span>
+      </div>
+
+      <div class="row">
+        <label>行距</label>
+        <input type="range" id="line-height" min="1.2" max="2.8" step="0.1" />
+        <span id="line-height-val" class="val">1.9</span>
+      </div>
+
+      <div class="row">
+        <label>字距</label>
+        <input type="range" id="letter-spacing" min="0" max="0.3" step="0.01" />
+        <span id="letter-spacing-val" class="val">0</span>
+      </div>
+
+      <div class="row">
+        <label>颜色</label>
+        <input type="color" id="font-color" />
+        <div class="swatches">
+          <button class="swatch" data-color="#dcdcdc" style="background:#dcdcdc"></button>
+          <button class="swatch" data-color="#e8d5a8" style="background:#e8d5a8"></button>
+          <button class="swatch" data-color="#a8d5a8" style="background:#a8d5a8"></button>
+          <button class="swatch" data-color="#a8c8e8" style="background:#a8c8e8"></button>
+          <button class="swatch" data-color="#e8a8c8" style="background:#e8a8c8"></button>
+          <button class="swatch" data-color="#b0b0b0" style="background:#b0b0b0"></button>
+        </div>
+      </div>
+
+      <div class="row">
+        <label>背景</label>
+        <div class="swatches">
+          <button class="swatch bg" data-bg="#1e1e1e" style="background:#1e1e1e"></button>
+          <button class="swatch bg" data-bg="#000000" style="background:#000000"></button>
+          <button class="swatch bg" data-bg="#f5e6c8" style="background:#f5e6c8"></button>
+          <button class="swatch bg" data-bg="#e8f0e0" style="background:#e8f0e0"></button>
+          <button class="swatch bg" data-bg="#e8eef5" style="background:#e8eef5"></button>
+          <button class="swatch bg" data-bg="#fafafa" style="background:#fafafa"></button>
+        </div>
+      </div>
+
+      <div class="row">
+        <label>字体</label>
+        <select id="font-family">
+          <option value='"Segoe UI", "Microsoft YaHei", system-ui, sans-serif'>系统默认</option>
+          <option value='"Microsoft YaHei", sans-serif'>微软雅黑</option>
+          <option value='"SimSun", serif'>宋体</option>
+          <option value='"KaiTi", serif'>楷体</option>
+          <option value='"SimHei", sans-serif'>黑体</option>
+          <option value='"DengXian", sans-serif'>等线</option>
+          <option value='"Consolas", monospace'>Consolas</option>
+        </select>
+      </div>
+
+      <div class="row">
+        <label>样式</label>
+        <button id="bold-btn" class="style-btn" title="粗体"><b>B</b></button>
+        <button id="italic-btn" class="style-btn" title="斜体"><i>I</i></button>
+      </div>
+
+      <div class="row">
+        <label>目标</label>
+        <input type="number" id="goal-input" min="100" step="100" />
+        <span class="val">字/日</span>
+      </div>
+
+      <div class="row">
+        <label>导出</label>
+        <button id="export-btn" class="style-btn" style="width:auto; padding:4px 12px;">导出 TXT</button>
+      </div>
+
+      <div class="row">
+        <label>仓库</label>
+        <input type="text" id="git-remote" placeholder="https://github.com/you/repo.git" />
+      </div>
+      <div class="row">
+        <label>令牌</label>
+        <input type="password" id="git-token" placeholder="GitHub Token" />
+      </div>
+      <div class="row">
+        <label>同步</label>
+        <button id="git-save-btn" class="style-btn" style="width:auto; padding:4px 10px;">保存</button>
+        <button id="git-sync-btn" class="style-btn" style="width:auto; padding:4px 10px;">同步</button>
+      </div>
+      <div id="git-status" class="stats-head"></div>
+
+      <div class="stats-section">
+        <div class="stats-head">近 7 天码字</div>
+        <ul id="stats-list"></ul>
+      </div>
+    </div>
+
+    <div id="main-body">
+      <aside id="sidebar">
+        <div id="sidebar-head">
+          <span>章节</span>
+          <button id="new-chapter-btn" class="icon-btn" title="新建章节">＋</button>
+        </div>
+        <ul id="chapter-list"></ul>
+      </aside>
+      <textarea id="editor" spellcheck="false" autocomplete="off" autocapitalize="off" placeholder="开始写作…"></textarea>
+    </div>
+
+    <footer id="statusbar" data-tauri-drag-region>
+      <span id="wordcount" class="dim">0 / 0</span>
+      <span id="hint" class="dim">Enter 换行缩进 · Shift+Enter 换行 · F12 显隐</span>
+    </footer>
+  </main>
+  <script src="main.js"></script>
+</body>
+</html>

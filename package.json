@@ -1,0 +1,13 @@
+{
+  "name": "syswatch",
+  "version": "0.1.0",
+  "private": true,
+  "description": "syswatch - minimal writing app",
+  "type": "module",
+  "scripts": {
+    "tauri": "tauri"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2"
+  }
+}
