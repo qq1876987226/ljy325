@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "syswatch",
+  "productName": "隐墨",
   "version": "0.1.0",
-  "identifier": "com.syswatch.app",
+  "identifier": "com.yinmo.app",
   "build": {
     "frontendDist": "../frontend"
   },
@@ -11,7 +11,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "syswatch",
+        "title": "隐墨",
         "transparent": true,
         "decorations": false,
         "alwaysOnTop": true,
@@ -24,7 +24,7 @@
       }
     ],
     "security": {
-      "csp": null
+      "csp": "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'"
     }
   },
   "bundle": {

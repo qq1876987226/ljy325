@@ -1,23 +1,25 @@
-// Prevents additional console window on Windows in release, DO NOT REMOVE!!
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod crypto;
+mod db;
+mod git_ops;
 
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-use aes_gcm::aead::{Aead, KeyInit};
-use aes_gcm::{Aes256Gcm, Nonce};
-use base64::engine::general_purpose::STANDARD as B64;
-use base64::Engine as _;
-use rand::RngCore;
 use rusqlite::Connection;
 use serde::Serialize;
-use git2::{Cred, RemoteCallbacks, Repository, Signature};
 use tauri::menu::{Menu, MenuItem};
-use tauri::tray::TrayIconBuilder;
-use tauri::{Manager, State};
+use tauri::tray::{MouseButton, TrayIconBuilder, TrayIconEvent};
+use tauri::{Emitter, Manager, State};
 
-/// 全局应用状态：数据库连接 + AES 密钥
+use crypto::{count_words, decrypt, encrypt, export_heading, load_or_create_key};
+use db::{
+    checkpoint, ensure_chapter, get_setting_value, init_db, today_local, update_daily_stats,
+    upsert_setting,
+};
+
 struct AppState {
     db: Mutex<Connection>,
     key: [u8; 32],
@@ -28,6 +30,18 @@ struct Chapter {
     id: i64,
     title: String,
     words: i64,
+}
+
+#[derive(Serialize)]
+struct ChapterBody {
+    content: String,
+    cursor: i64,
+}
+
+#[derive(Serialize)]
+struct SaveResult {
+    chapter_words: i64,
+    today_words: i64,
 }
 
 #[derive(Serialize)]
@@ -42,178 +56,47 @@ struct GitConfig {
     has_token: bool,
 }
 
+const ALLOWED_SETTINGS: &[&str] = &[
+    "font_size",
+    "line_height",
+    "letter_spacing",
+    "font_color",
+    "bg_color",
+    "font_family",
+    "font_bold",
+    "font_italic",
+    "last_chapter_id",
+    "text_alpha",
+    "sidebar_hidden",
+    "stealth",
+];
+
 fn data_dir(app: &tauri::AppHandle) -> PathBuf {
     app.path()
         .app_data_dir()
         .expect("failed to resolve app data dir")
 }
 
-/// 首次运行生成 32 字节随机密钥并落盘；之后从磁盘读取。
-fn load_or_create_key(dir: &PathBuf) -> [u8; 32] {
-    let key_path = dir.join("key.bin");
-    if key_path.exists() {
-        let bytes = fs::read(&key_path).expect("failed to read key file");
-        let mut key = [0u8; 32];
-        key.copy_from_slice(&bytes[..32]);
-        key
-    } else {
-        let mut key = [0u8; 32];
-        rand::thread_rng().fill_bytes(&mut key);
-        fs::write(&key_path, key).expect("failed to write key file");
-        key
+fn show_main(app: &tauri::AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.show();
+        let _ = w.set_skip_taskbar(false);
+        let _ = w.set_focus();
     }
 }
-
-/// AES-256-GCM 加密，输出 base64(nonce || ciphertext)。
-fn encrypt(key: &[u8; 32], plaintext: &str) -> String {
-    let cipher = Aes256Gcm::new_from_slice(key).expect("invalid key length");
-    let mut nonce_bytes = [0u8; 12];
-    rand::thread_rng().fill_bytes(&mut nonce_bytes);
-    let nonce = Nonce::from_slice(&nonce_bytes);
-    let ct = cipher
-        .encrypt(nonce, plaintext.as_bytes())
-        .expect("encrypt failed");
-    let mut out = nonce_bytes.to_vec();
-    out.extend_from_slice(&ct);
-    B64.encode(out)
-}
-
-/// 解密 base64(nonce || ciphertext)。对空/无效数据容错，返回空字符串而非 panic。
-fn decrypt(key: &[u8; 32], encoded: &str) -> String {
-    if encoded.is_empty() {
-        return String::new();
-    }
-    let cipher = match Aes256Gcm::new_from_slice(key) {
-        Ok(c) => c,
-        Err(_) => return String::new(),
-    };
-    let data = match B64.decode(encoded) {
-        Ok(d) => d,
-        Err(_) => return String::new(),
-    };
-    if data.len() < 12 {
-        return String::new();
-    }
-    let (nonce_bytes, ct) = data.split_at(12);
-    let nonce = Nonce::from_slice(nonce_bytes);
-    match cipher.decrypt(nonce, ct) {
-        Ok(pt) => String::from_utf8(pt).unwrap_or_default(),
-        Err(_) => String::new(),
-    }
-}
-
-fn count_words(text: &str) -> i64 {
-    text.chars().filter(|c| !c.is_whitespace()).count() as i64
-}
-
-fn get_setting_value(db: &Connection, key: &str) -> Option<String> {
-    db.query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| r.get(0))
-        .ok()
-}
-
-fn has_column(conn: &Connection, table: &str, column: &str) -> bool {
-    conn.prepare(&format!("PRAGMA table_info({})", table))
-        .and_then(|mut stmt| {
-            let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
-            Ok(rows.filter_map(|n| n.ok()).any(|n| n == column))
-        })
-        .unwrap_or(false)
-}
-
-fn init_db(dir: &PathBuf) -> Connection {
-    let db_path = dir.join("novel.db");
-    let conn = Connection::open(db_path).expect("failed to open db");
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS chapter (
-            id INTEGER PRIMARY KEY,
-            title TEXT NOT NULL DEFAULT '',
-            content TEXT NOT NULL DEFAULT '',
-            sort INTEGER NOT NULL DEFAULT 0,
-            created_at TEXT NOT NULL DEFAULT (datetime('now')),
-            updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-        );
-        CREATE TABLE IF NOT EXISTS settings (
-            key TEXT PRIMARY KEY,
-            value TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS daily_stats (
-            date TEXT PRIMARY KEY,
-            words INTEGER NOT NULL DEFAULT 0
-        );",
-    )
-    .expect("failed to init schema");
-    migrate(&conn);
-    conn
-}
-
-/// 旧版单章节表升级：补充 title / sort / created_at 列。
-fn migrate(conn: &Connection) {
-    if !has_column(conn, "chapter", "title") {
-        let _ = conn.execute(
-            "ALTER TABLE chapter ADD COLUMN title TEXT NOT NULL DEFAULT ''",
-            [],
-        );
-        let _ = conn.execute(
-            "ALTER TABLE chapter ADD COLUMN sort INTEGER NOT NULL DEFAULT 0",
-            [],
-        );
-        let _ = conn.execute(
-            "ALTER TABLE chapter ADD COLUMN created_at TEXT NOT NULL DEFAULT (datetime('now'))",
-            [],
-        );
-        let _ = conn.execute("UPDATE chapter SET title = '第一章' WHERE title = ''", []);
-    }
-    ensure_chapter(conn);
-}
-
-/// 保证至少存在一个章节。
-fn ensure_chapter(conn: &Connection) {
-    let count: i64 = conn
-        .query_row("SELECT COUNT(*) FROM chapter", [], |r| r.get(0))
-        .unwrap_or(0);
-    if count == 0 {
-        let _ = conn.execute(
-            "INSERT INTO chapter (title, content, sort) VALUES ('第一章', '', 1)",
-            [],
-        );
-    }
-}
-
-/// 更新今日字数统计（所有章节字数之和）。
-fn update_daily_stats(conn: &Connection, key: &[u8; 32]) {
-    let mut total = 0i64;
-    if let Ok(mut stmt) = conn.prepare("SELECT content FROM chapter") {
-        if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
-            for row in rows.flatten() {
-                total += count_words(&decrypt(key, &row));
-            }
-        }
-    }
-    let _ = conn.execute(
-        "INSERT INTO daily_stats (date, words) VALUES (date('now','localtime'), ?1)
-         ON CONFLICT(date) DO UPDATE SET words = ?1",
-        [total],
-    );
-}
-
-// ---------- 章节命令 ----------
 
 #[tauri::command]
 fn list_chapters(state: State<'_, AppState>) -> Result<Vec<Chapter>, String> {
     let db = state.db.lock().map_err(|e| e.to_string())?;
-    let key = state.key;
     let mut stmt = db
-        .prepare("SELECT id, title, content FROM chapter ORDER BY sort, id")
+        .prepare("SELECT id, title, words FROM chapter ORDER BY sort, id")
         .map_err(|e| e.to_string())?;
     let rows = stmt
-        .query_map([], move |r| {
-            let id: i64 = r.get(0)?;
-            let title: String = r.get(1)?;
-            let enc: String = r.get(2)?;
+        .query_map([], |r| {
             Ok(Chapter {
-                id,
-                title,
-                words: count_words(&decrypt(&key, &enc)),
+                id: r.get(0)?,
+                title: r.get(1)?,
+                words: r.get(2)?,
             })
         })
         .map_err(|e| e.to_string())?;
@@ -224,12 +107,10 @@ fn list_chapters(state: State<'_, AppState>) -> Result<Vec<Chapter>, String> {
 fn create_chapter(state: State<'_, AppState>, title: String) -> Result<i64, String> {
     let db = state.db.lock().map_err(|e| e.to_string())?;
     let max_sort: i64 = db
-        .query_row("SELECT COALESCE(MAX(sort), 0) FROM chapter", [], |r| {
-            r.get(0)
-        })
+        .query_row("SELECT COALESCE(MAX(sort), 0) FROM chapter", [], |r| r.get(0))
         .unwrap_or(0);
     db.execute(
-        "INSERT INTO chapter (title, content, sort) VALUES (?1, '', ?2)",
+        "INSERT INTO chapter (title, content, sort, words) VALUES (?1, '', ?2, 0)",
         rusqlite::params![title.as_str(), max_sort + 1],
     )
     .map_err(|e| e.to_string())?;
@@ -241,7 +122,8 @@ fn delete_chapter(state: State<'_, AppState>, id: i64) -> Result<(), String> {
     let db = state.db.lock().map_err(|e| e.to_string())?;
     db.execute("DELETE FROM chapter WHERE id = ?1", [id])
         .map_err(|e| e.to_string())?;
-    ensure_chapter(&db);
+    ensure_chapter(&db)?;
+    update_daily_stats(&db)?;
     Ok(())
 }
 
@@ -257,32 +139,50 @@ fn rename_chapter(state: State<'_, AppState>, id: i64, title: String) -> Result<
 }
 
 #[tauri::command]
-fn load_chapter(state: State<'_, AppState>, id: i64) -> Result<String, String> {
+fn load_chapter(state: State<'_, AppState>, id: i64) -> Result<ChapterBody, String> {
     let db = state.db.lock().map_err(|e| e.to_string())?;
-    let encrypted: Option<String> = db
-        .query_row("SELECT content FROM chapter WHERE id = ?1", [id], |r| {
-            r.get(0)
-        })
-        .ok();
-    Ok(encrypted
-        .map(|c| decrypt(&state.key, &c))
-        .unwrap_or_default())
+    match db.query_row(
+        "SELECT content, cursor FROM chapter WHERE id = ?1",
+        [id],
+        |r| {
+            let enc: String = r.get(0)?;
+            let cursor: i64 = r.get(1)?;
+            Ok(ChapterBody {
+                content: decrypt(&state.key, &enc),
+                cursor,
+            })
+        },
+    ) {
+        Ok(body) => Ok(body),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(ChapterBody {
+            content: String::new(),
+            cursor: 0,
+        }),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 #[tauri::command]
-fn save_chapter(state: State<'_, AppState>, id: i64, content: String) -> Result<(), String> {
-    let encrypted = encrypt(&state.key, &content);
+fn save_chapter(
+    state: State<'_, AppState>,
+    id: i64,
+    content: String,
+    cursor: i64,
+) -> Result<SaveResult, String> {
+    let words = count_words(&content);
+    let encrypted = encrypt(&state.key, &content)?;
     let db = state.db.lock().map_err(|e| e.to_string())?;
     db.execute(
-        "UPDATE chapter SET content = ?1, updated_at = datetime('now') WHERE id = ?2",
-        rusqlite::params![encrypted.as_str(), id],
+        "UPDATE chapter SET content = ?1, words = ?2, cursor = ?3, updated_at = datetime('now') WHERE id = ?4",
+        rusqlite::params![encrypted.as_str(), words, cursor.max(0), id],
     )
     .map_err(|e| e.to_string())?;
-    update_daily_stats(&db, &state.key);
-    Ok(())
+    let today_words = update_daily_stats(&db)?;
+    Ok(SaveResult {
+        chapter_words: words,
+        today_words,
+    })
 }
-
-// ---------- 统计 ----------
 
 #[tauri::command]
 fn get_stats(state: State<'_, AppState>, days: i64) -> Result<Vec<DailyStat>, String> {
@@ -301,7 +201,20 @@ fn get_stats(state: State<'_, AppState>, days: i64) -> Result<Vec<DailyStat>, St
     rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
 }
 
-/// 导出全部章节为网文格式 TXT，写到桌面，返回文件路径。
+#[tauri::command]
+fn get_today_words(state: State<'_, AppState>) -> Result<i64, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    let today = today_local(&db);
+    let words: i64 = db
+        .query_row(
+            "SELECT words FROM daily_stats WHERE date = ?1",
+            [today],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    Ok(words)
+}
+
 #[tauri::command]
 fn export_txt(state: State<'_, AppState>, app: tauri::AppHandle) -> Result<String, String> {
     let db = state.db.lock().map_err(|e| e.to_string())?;
@@ -309,9 +222,7 @@ fn export_txt(state: State<'_, AppState>, app: tauri::AppHandle) -> Result<Strin
         .prepare("SELECT title, content FROM chapter ORDER BY sort, id")
         .map_err(|e| e.to_string())?;
     let rows = stmt
-        .query_map([], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
         .map_err(|e| e.to_string())?;
 
     let mut out = String::new();
@@ -320,7 +231,8 @@ fn export_txt(state: State<'_, AppState>, app: tauri::AppHandle) -> Result<Strin
         let (title, enc) = row.map_err(|e| e.to_string())?;
         let content = decrypt(&state.key, &enc);
         idx += 1;
-        out.push_str(&format!("第{}章 {}\n\n", idx, title));
+        out.push_str(&export_heading(idx, &title));
+        out.push_str("\n\n");
         out.push_str(content.trim_end());
         out.push_str("\n\n");
     }
@@ -335,24 +247,21 @@ fn export_txt(state: State<'_, AppState>, app: tauri::AppHandle) -> Result<Strin
     Ok(path.to_string_lossy().to_string())
 }
 
-// ---------- Git 云同步 ----------
-
 #[tauri::command]
-fn set_git_config(state: State<'_, AppState>, remote: String, token: String) -> Result<(), String> {
+fn set_git_config(
+    state: State<'_, AppState>,
+    remote: String,
+    token: Option<String>,
+) -> Result<(), String> {
     let db = state.db.lock().map_err(|e| e.to_string())?;
-    let enc_token = encrypt(&state.key, &token);
-    db.execute(
-        "INSERT INTO settings (key, value) VALUES ('git_remote', ?1)
-         ON CONFLICT(key) DO UPDATE SET value = ?1",
-        [remote.as_str()],
-    )
-    .map_err(|e| e.to_string())?;
-    db.execute(
-        "INSERT INTO settings (key, value) VALUES ('git_token', ?1)
-         ON CONFLICT(key) DO UPDATE SET value = ?1",
-        [enc_token.as_str()],
-    )
-    .map_err(|e| e.to_string())?;
+    upsert_setting(&db, "git_remote", remote.trim())?;
+    if let Some(token) = token {
+        let token = token.trim();
+        if !token.is_empty() {
+            let enc_token = encrypt(&state.key, token)?;
+            upsert_setting(&db, "git_token", &enc_token)?;
+        }
+    }
     Ok(())
 }
 
@@ -368,95 +277,37 @@ fn get_git_config(state: State<'_, AppState>) -> Result<GitConfig, String> {
 fn git_sync(state: State<'_, AppState>, app: tauri::AppHandle) -> Result<String, String> {
     let (remote, token) = {
         let db = state.db.lock().map_err(|e| e.to_string())?;
+        checkpoint(&db)?;
         let remote = get_setting_value(&db, "git_remote").ok_or("未配置远程仓库")?;
         let enc = get_setting_value(&db, "git_token").ok_or("未配置访问令牌")?;
         let token = decrypt(&state.key, &enc);
         (remote, token)
     };
-
-    let dir = data_dir(&app);
-    fs::write(dir.join(".gitignore"), "key.bin\n").map_err(|e| e.to_string())?;
-
-    let repo = Repository::open(&dir)
-        .or_else(|_| Repository::init(&dir))
-        .map_err(|e| e.to_string())?;
-
-    let mut index = repo.index().map_err(|e| e.to_string())?;
-    index
-        .add_all(["*"].iter(), git2::IndexAddOption::DEFAULT, None)
-        .map_err(|e| e.to_string())?;
-    index.write().map_err(|e| e.to_string())?;
-
-    let sig = Signature::now("syswatch", "syswatch@local").map_err(|e| e.to_string())?;
-    let tree_id = index.write_tree().map_err(|e| e.to_string())?;
-    let tree = repo.find_tree(tree_id).map_err(|e| e.to_string())?;
-    let head = repo
-        .head()
-        .ok()
-        .and_then(|h| h.target())
-        .and_then(|t| repo.find_commit(t).ok());
-    match head {
-        Some(parent) => {
-            let _ = repo.commit(Some("HEAD"), &sig, &sig, "auto sync", &tree, &[&parent]);
-        }
-        None => {
-            let _ = repo.commit(Some("HEAD"), &sig, &sig, "auto sync", &tree, &[]);
-        }
-    }
-
-    repo.remote_set_url("origin", &remote)
-        .map_err(|e| e.to_string())?;
-
-    let branch = repo
-        .head()
-        .ok()
-        .and_then(|h| h.shorthand().map(|s| s.to_string()))
-        .unwrap_or_else(|| "master".to_string());
-
-    let mut cb = RemoteCallbacks::new();
-    cb.credentials(move |_url, username, _allowed| {
-        Cred::userpass_plaintext(username.unwrap_or("git"), &token)
-    });
-    let mut opts = git2::PushOptions::new();
-    opts.remote_callbacks(cb);
-    let refspec = format!("refs/heads/{}:refs/heads/{}", branch, branch);
-    let mut origin = repo.find_remote("origin").map_err(|e| e.to_string())?;
-    origin
-        .push(&[refspec.as_str()], Some(&mut opts))
-        .map_err(|e| e.to_string())?;
-
-    Ok("同步完成".to_string())
+    git_ops::sync(&data_dir(&app), &remote, &token)
 }
-
-// ---------- 目标 / 设置 / 窗口 ----------
 
 #[tauri::command]
 fn get_goal(state: State<'_, AppState>) -> Result<i32, String> {
     let db = state.db.lock().map_err(|e| e.to_string())?;
-    let goal: Option<i32> = db
-        .query_row("SELECT value FROM settings WHERE key = 'goal'", [], |r| {
-            r.get::<_, String>(0)
-        })
-        .ok()
+    let goal: Option<i32> = get_setting_value(&db, "goal")
         .and_then(|s| s.parse().ok());
     Ok(goal.unwrap_or(3000))
 }
 
 #[tauri::command]
 fn set_goal(state: State<'_, AppState>, goal: i32) -> Result<(), String> {
+    if goal <= 0 {
+        return Err("目标须为正整数".into());
+    }
     let db = state.db.lock().map_err(|e| e.to_string())?;
-    db.execute(
-        "INSERT INTO settings (key, value) VALUES ('goal', ?1)
-         ON CONFLICT(key) DO UPDATE SET value = ?1",
-        [goal.to_string()],
-    )
-    .map_err(|e| e.to_string())?;
-    Ok(())
+    upsert_setting(&db, "goal", &goal.to_string())
 }
 
 #[tauri::command]
 fn set_window_stealth(window: tauri::Window, stealth: bool) -> Result<(), String> {
-    window.set_resizable(!stealth).map_err(|e| e.to_string())
+    window.set_resizable(!stealth).map_err(|e| e.to_string())?;
+    window.set_skip_taskbar(stealth).map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 #[tauri::command]
@@ -470,56 +321,66 @@ fn close_window(window: tauri::Window) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn quit_app(app: tauri::AppHandle) {
+    app.exit(0);
+}
+
+#[tauri::command]
 fn get_setting(state: State<'_, AppState>, key: String) -> Result<Option<String>, String> {
+    if !ALLOWED_SETTINGS.contains(&key.as_str()) {
+        return Err("不允许的设置项".into());
+    }
     let db = state.db.lock().map_err(|e| e.to_string())?;
-    let val: Option<String> = db
-        .query_row("SELECT value FROM settings WHERE key = ?1", [key.as_str()], |r| {
-            r.get(0)
-        })
-        .ok();
-    Ok(val)
+    Ok(get_setting_value(&db, &key))
 }
 
 #[tauri::command]
 fn set_setting(state: State<'_, AppState>, key: String, value: String) -> Result<(), String> {
+    if !ALLOWED_SETTINGS.contains(&key.as_str()) {
+        return Err("不允许的设置项".into());
+    }
     let db = state.db.lock().map_err(|e| e.to_string())?;
-    db.execute(
-        "INSERT INTO settings (key, value) VALUES (?1, ?2)
-         ON CONFLICT(key) DO UPDATE SET value = ?2",
-        [key.as_str(), value.as_str()],
-    )
-    .map_err(|e| e.to_string())?;
-    Ok(())
+    upsert_setting(&db, &key, &value)
 }
 
 fn main() {
     tauri::Builder::default()
         .setup(|app| {
             let dir = data_dir(app.handle());
-            fs::create_dir_all(&dir).expect("failed to create data dir");
-            let key = load_or_create_key(&dir);
-            let db = init_db(&dir);
+            fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            let key = load_or_create_key(&dir)?;
+            let db = init_db(&dir, &key)?;
             app.manage(AppState {
                 db: Mutex::new(db),
                 key,
             });
 
-            // 托盘图标 + 菜单
             let show = MenuItem::with_id(app, "show", "显示", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&show, &quit])?;
             let _tray = TrayIconBuilder::new()
                 .icon(app.default_window_icon().expect("missing icon").clone())
+                .tooltip("隐墨")
                 .menu(&menu)
                 .show_menu_on_left_click(true)
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::DoubleClick {
+                        button: MouseButton::Left,
+                        ..
+                    } = event
+                    {
+                        show_main(tray.app_handle());
+                    }
+                })
                 .on_menu_event(|app, event| match event.id.as_ref() {
-                    "show" => {
+                    "show" => show_main(app),
+                    "quit" => {
                         if let Some(w) = app.get_webview_window("main") {
-                            let _ = w.show();
-                            let _ = w.set_focus();
+                            let _ = w.emit("quit-requested", ());
+                        } else {
+                            app.exit(0);
                         }
                     }
-                    "quit" => app.exit(0),
                     _ => {}
                 })
                 .build(app)?;
@@ -528,6 +389,7 @@ fn main() {
         })
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let _ = window.emit("hide-requested", ());
                 let _ = window.hide();
                 api.prevent_close();
             }
@@ -540,6 +402,7 @@ fn main() {
             load_chapter,
             save_chapter,
             get_stats,
+            get_today_words,
             export_txt,
             set_git_config,
             get_git_config,
@@ -549,6 +412,7 @@ fn main() {
             set_window_stealth,
             minimize_window,
             close_window,
+            quit_app,
             get_setting,
             set_setting
         ])

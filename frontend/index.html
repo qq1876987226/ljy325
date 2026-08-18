@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>syswatch</title>
+  <title>隐墨</title>
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
@@ -11,7 +11,7 @@
     <header id="topbar">
       <button id="settings-btn" class="icon-btn" title="设置">设置</button>
       <button id="toc-btn" class="icon-btn" title="目录">目录</button>
-      <span id="title" class="dim" data-tauri-drag-region>syswatch</span>
+      <span id="title" class="dim" data-tauri-drag-region>隐墨</span>
       <div id="window-controls">
         <button id="min-btn" class="icon-btn" title="最小化">—</button>
         <button id="close-btn" class="icon-btn" title="关闭">×</button>
@@ -130,8 +130,9 @@
     </div>
 
     <footer id="statusbar" data-tauri-drag-region>
-      <span id="wordcount" class="dim">0 / 0</span>
-      <span id="hint" class="dim">Enter 换行缩进 · Shift+Enter 换行 · F12 显隐</span>
+      <span id="wordcount" class="dim">本章 0 · 今日 0 / 0</span>
+      <span id="save-state" class="dim">已保存</span>
+      <span id="hint" class="dim">Enter 分段 · Shift+Enter 换行 · F12 隐身 · 关闭后托盘打开</span>
     </footer>
   </main>
   <script src="main.js"></script>

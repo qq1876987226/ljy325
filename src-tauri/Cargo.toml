@@ -1,7 +1,7 @@
 [package]
-name = "syswatch"
+name = "yinmo"
 version = "0.1.0"
-description = "minimal writing app"
+description = "隐墨 — 透明窗口写作应用"
 edition = "2021"
 
 [build-dependencies]

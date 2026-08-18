@@ -1,8 +1,8 @@
 {
-  "name": "syswatch",
+  "name": "yinmo",
   "version": "0.1.0",
   "private": true,
-  "description": "syswatch - minimal writing app",
+  "description": "隐墨 — 透明窗口写作应用",
   "type": "module",
   "scripts": {
     "tauri": "tauri"
