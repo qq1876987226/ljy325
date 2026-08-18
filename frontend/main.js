@@ -1,4 +1,4 @@
-// syswatch 前端逻辑
+// 隐墨 前端逻辑
 "use strict";
 
 const app = document.getElementById("app");

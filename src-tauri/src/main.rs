@@ -387,7 +387,7 @@ fn git_sync(state: State<'_, AppState>, app: tauri::AppHandle) -> Result<String,
         .map_err(|e| e.to_string())?;
     index.write().map_err(|e| e.to_string())?;
 
-    let sig = Signature::now("syswatch", "syswatch@local").map_err(|e| e.to_string())?;
+    let sig = Signature::now("yinmo", "yinmo@local").map_err(|e| e.to_string())?;
     let tree_id = index.write_tree().map_err(|e| e.to_string())?;
     let tree = repo.find_tree(tree_id).map_err(|e| e.to_string())?;
     let head = repo

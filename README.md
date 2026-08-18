@@ -1,15 +1,19 @@
-# syswatch
+# 隐墨
 
-透明窗口写作应用（Windows MVP）。窗口背景可一键隐藏、文字透明度可调节，正文以 AES-256-GCM 加密后存入 SQLite。
+透明窗口写作应用（Windows）。窗口背景可一键隐藏、文字透明度可调节，正文以 AES-256-GCM 加密后存入 SQLite。
 
-## 功能（MVP）
+包名 / 标识：`yinmo` / `com.yinmo.app`
+
+## 功能
 
 - 透明无边框置顶窗口
 - `F12` 一键背景显隐
 - `Ctrl + 滚轮` 调节文字透明度
 - 纯文本写作 + 实时字数统计（当前 / 目标）
+- 多章节管理（新建、重命名、删除）
 - 正文 AES-256-GCM 加密存储（SQLite 单文件）
 - 自动保存（输入停顿 600ms）
+- 近 7 天码字统计、TXT 导出、Git 云同步
 
 ## 技术栈
 
@@ -32,7 +36,7 @@ cargo tauri dev
 
 ## 数据位置
 
-应用数据目录（Windows）：`%APPDATA%\com.syswatch.app\`
+应用数据目录（Windows）：`%APPDATA%\com.yinmo.app\`
 
 - `novel.db` — 加密后的正文与设置
 - `key.bin` — AES 密钥（首次运行自动生成）
@@ -41,4 +45,4 @@ cargo tauri dev
 
 ## 说明
 
-当前为 MVP，仅支持单章节。章节树、设定集、云同步（内嵌 git）、TXT 导出为后续迭代。
+后续迭代：设定集。
