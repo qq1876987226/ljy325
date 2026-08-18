@@ -4,6 +4,7 @@
 const app = document.getElementById("app");
 const editor = document.getElementById("editor");
 const wordcountEl = document.getElementById("wordcount");
+const saveStateEl = document.getElementById("save-state");
 
 const settingsBtn = document.getElementById("settings-btn");
 const settingsPanel = document.getElementById("settings-panel");
@@ -39,17 +40,21 @@ const DEFAULT_FAMILY = '"Segoe UI", "Microsoft YaHei", system-ui, sans-serif';
 
 let textAlpha = 1;
 let goal = 3000;
+let todayWords = 0;
 let stealth = false;
 let bold = false;
 let italic = false;
-let lastCursor = 0;
 let saveTimer = null;
 let currentId = null;
 let chapters = [];
+let saving = false;
+let saveAgain = false;
+let dirty = false;
+let alphaTimer = null;
+let gitHasToken = false;
 
 const { invoke } = window.__TAURI__.core;
-
-// ---------- 基础 ----------
+const { listen } = window.__TAURI__.event;
 
 function applyTextAlpha() {
   document.documentElement.style.setProperty("--text-alpha", textAlpha.toFixed(2));
@@ -59,14 +64,20 @@ function countChars(text) {
   return text.replace(/\s+/g, "").length;
 }
 
+function setSaveState(text) {
+  saveStateEl.textContent = text;
+}
+
 function updateWordcount() {
   const n = countChars(editor.value);
-  const pct = goal > 0 ? Math.round((n / goal) * 100) : 0;
-  wordcountEl.textContent = `${n} / ${goal} · ${pct}%`;
+  const pct = goal > 0 ? Math.round((todayWords / goal) * 100) : 0;
+  wordcountEl.textContent = `本章 ${n} · 今日 ${todayWords} / ${goal} · ${pct}%`;
 }
 
 function hexToRgb(hex) {
-  const h = hex.replace("#", "");
+  let h = String(hex || "").replace("#", "");
+  if (h.length === 3) h = h.split("").map((c) => c + c).join("");
+  if (h.length !== 6) return "220, 220, 220";
   return `${parseInt(h.substring(0, 2), 16)}, ${parseInt(h.substring(2, 4), 16)}, ${parseInt(h.substring(4, 6), 16)}`;
 }
 
@@ -87,42 +98,36 @@ async function getSetting(key, fallback) {
   }
 }
 
-// 统一编辑后处理：字数 + 光标记录 + 防抖保存
 function afterEdit() {
-  lastCursor = editor.selectionStart;
+  dirty = true;
+  setSaveState("未保存");
   updateWordcount();
   clearTimeout(saveTimer);
-  saveTimer = setTimeout(save, 600);
+  saveTimer = setTimeout(() => {
+    save();
+  }, 600);
 }
 
-function trackCursor() {
-  lastCursor = editor.selectionStart;
-}
-
-// 智能标点转换：-- → ——，... → ……
 function handleSmartPunct() {
   const pos = editor.selectionStart;
   const before = editor.value.slice(0, pos);
   if (before.endsWith("--")) {
-    const nb = before.slice(0, -2) + "——";
-    editor.value = nb + editor.value.slice(pos);
-    editor.selectionStart = editor.selectionEnd = nb.length;
+    editor.setRangeText("——", pos - 2, pos, "end");
+    afterEdit();
     return true;
   }
   if (before.endsWith("...")) {
-    const nb = before.slice(0, -3) + "……";
-    editor.value = nb + editor.value.slice(pos);
-    editor.selectionStart = editor.selectionEnd = nb.length;
+    editor.setRangeText("……", pos - 3, pos, "end");
+    afterEdit();
     return true;
   }
   return false;
 }
 
-// ---------- F12 背景显隐 + 去边框 ----------
-
 async function toggleStealth() {
   stealth = !stealth;
   app.classList.toggle("stealth", stealth);
+  setSetting("stealth", stealth ? "1" : "0");
   try {
     await invoke("set_window_stealth", { stealth });
   } catch (err) {
@@ -130,35 +135,27 @@ async function toggleStealth() {
   }
 }
 
-// ---------- Enter 分段 / 引号配对 ----------
-
-// 输入字符 -> 插入的 [开符号, 闭符号]（半角引号自动转全角）
 const PAIRS = {
-  '"': ['“', '”'],
-  "'": ['‘', '’'],
-  "(": ['(', ')'],
-  "[": ['[', ']'],
-  "{": ['{', '}'],
-  "「": ['「', '」'],
-  "“": ['“', '”'],
-  "‘": ['‘', '’'],
-  "（": ['（', '）'],
-  "《": ['《', '》'],
-  "【": ['【', '】'],
+  '"': ["“", "”"],
+  "'": ["‘", "’"],
+  "(": ["(", ")"],
+  "[": ["[", "]"],
+  "{": ["{", "}"],
+  "「": ["「", "」"],
+  "“": ["“", "”"],
+  "‘": ["‘", "’"],
+  "（": ["（", "）"],
+  "《": ["《", "》"],
+  "【": ["【", "】"],
 };
 const CLOSERS = new Set(Object.values(PAIRS).map((p) => p[1]));
 CLOSERS.add('"');
 CLOSERS.add("'");
 
 function insertParagraphBreak() {
-  const pos = editor.selectionStart;
-  const before = editor.value.slice(0, pos);
-  const after = editor.value.slice(editor.selectionEnd);
-  // 换行 + 段首自动缩进两个全角空格（网文标准格式）
-  const insert = "\n\u3000\u3000";
-  editor.value = before + insert + after;
-  const np = pos + insert.length;
-  editor.selectionStart = editor.selectionEnd = np;
+  const start = editor.selectionStart;
+  const end = editor.selectionEnd;
+  editor.setRangeText("\n\u3000\u3000", start, end, "end");
   afterEdit();
 }
 
@@ -172,7 +169,6 @@ function insertPair(open, close) {
 }
 
 window.addEventListener("keydown", (e) => {
-  // F12
   if (e.key === "F12") {
     e.preventDefault();
     toggleStealth();
@@ -181,38 +177,32 @@ window.addEventListener("keydown", (e) => {
 
   if (e.isComposing || e.ctrlKey || e.altKey || e.metaKey) return;
 
-  // Enter 自动分段（Shift+Enter 为普通换行，不拦截）
-  if (e.key === "Enter" && !e.shiftKey) {
+  if (e.key === "Enter" && !e.shiftKey && e.target === editor) {
     e.preventDefault();
     insertParagraphBreak();
   }
 });
 
-// 引号/括号配对：用 beforeinput 捕获实际插入字符（含中文输入法产生的全角标点）
 editor.addEventListener("beforeinput", (e) => {
   if (e.inputType !== "insertText" || !e.data || e.data.length !== 1) return;
   const ch = e.data;
   const pos = editor.selectionStart;
   const next = editor.value[pos];
 
-  // 闭合跳过：输入闭合符且光标后紧跟该闭合符
   if (
     (CLOSERS.has(ch) && next === ch) ||
-    (ch === '"' && next === '”') ||
-    (ch === "'" && next === '’')
+    (ch === '"' && next === "”") ||
+    (ch === "'" && next === "’")
   ) {
     e.preventDefault();
     editor.selectionStart = editor.selectionEnd = pos + 1;
     return;
   }
-  // 自动配对
   if (PAIRS[ch]) {
     e.preventDefault();
     insertPair(PAIRS[ch][0], PAIRS[ch][1]);
   }
 });
-
-// ---------- Ctrl+滚轮 文字透明度 ----------
 
 window.addEventListener(
   "wheel",
@@ -222,30 +212,65 @@ window.addEventListener(
     const delta = e.deltaY > 0 ? -0.05 : 0.05;
     textAlpha = Math.min(1, Math.max(0.05, textAlpha + delta));
     applyTextAlpha();
+    clearTimeout(alphaTimer);
+    alphaTimer = setTimeout(() => setSetting("text_alpha", String(textAlpha)), 400);
   },
   { passive: false }
 );
-
-// ---------- 编辑 + 保存 ----------
 
 editor.addEventListener("input", () => {
   if (handleSmartPunct()) return;
   afterEdit();
 });
-editor.addEventListener("click", trackCursor);
-editor.addEventListener("keyup", trackCursor);
 
 async function save() {
   if (currentId == null) return;
+  if (saving) {
+    saveAgain = true;
+    return;
+  }
+  saving = true;
+  setSaveState("保存中");
+  const id = currentId;
+  const content = editor.value;
+  const cursor = editor.selectionStart;
   try {
-    await invoke("save_chapter", { id: currentId, content: editor.value });
-    setSetting("cursor_pos", String(lastCursor));
+    const res = await invoke("save_chapter", { id, content, cursor });
+    todayWords = res.today_words;
+    const ch = chapters.find((c) => c.id === id);
+    if (ch) ch.words = res.chapter_words;
+    if (id === currentId) {
+      renderChapters();
+      updateWordcount();
+    }
+    dirty = false;
+    setSaveState("已保存");
   } catch (err) {
     console.error("save failed:", err);
+    dirty = true;
+    setSaveState("保存失败");
+  } finally {
+    saving = false;
+    if (saveAgain) {
+      saveAgain = false;
+      await save();
+    }
   }
 }
 
-// ---------- 章节树管理 ----------
+async function persistCurrent() {
+  clearTimeout(saveTimer);
+  await save();
+}
+
+async function hideToTray(cmd) {
+  await persistCurrent();
+  try {
+    await invoke(cmd);
+  } catch (err) {
+    console.error(cmd, err);
+  }
+}
 
 async function loadChapters() {
   try {
@@ -284,47 +309,97 @@ function renderChapters() {
     li.addEventListener("click", () => switchChapter(ch.id));
     del.addEventListener("click", (e) => {
       e.stopPropagation();
-      deleteChapter(ch.id);
+      deleteChapter(ch.id, ch.title);
     });
-    li.addEventListener("dblclick", () => renameChapter(ch.id, ch.title));
+    title.addEventListener("dblclick", (e) => {
+      e.stopPropagation();
+      startRename(title, ch);
+    });
 
     chapterList.appendChild(li);
   });
 }
 
-async function switchChapter(id) {
-  if (id === currentId) return;
-  await save();
+function startRename(titleEl, ch) {
+  titleEl.contentEditable = "true";
+  titleEl.focus();
+  const range = document.createRange();
+  range.selectNodeContents(titleEl);
+  const sel = window.getSelection();
+  sel.removeAllRanges();
+  sel.addRange(range);
+
+  const finish = async (ok) => {
+    titleEl.contentEditable = "false";
+    titleEl.removeEventListener("blur", onBlur);
+    titleEl.removeEventListener("keydown", onKey);
+    const next = titleEl.textContent.trim();
+    if (!ok || !next || next === ch.title) {
+      titleEl.textContent = ch.title || "未命名";
+      return;
+    }
+    try {
+      await invoke("rename_chapter", { id: ch.id, title: next });
+      await loadChapters();
+    } catch (err) {
+      console.error("rename_chapter failed:", err);
+      titleEl.textContent = ch.title || "未命名";
+    }
+  };
+  const onBlur = () => finish(true);
+  const onKey = (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      e.stopPropagation();
+      titleEl.blur();
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      finish(false);
+    }
+  };
+  titleEl.addEventListener("blur", onBlur);
+  titleEl.addEventListener("keydown", onKey);
+}
+
+async function applyChapter(id) {
   currentId = id;
   try {
-    const content = await invoke("load_chapter", { id });
-    editor.value = content;
+    const body = await invoke("load_chapter", { id });
+    editor.value = body.content || "";
+    const cursor = Math.min(Math.max(0, body.cursor || 0), editor.value.length);
+    editor.selectionStart = editor.selectionEnd = cursor;
   } catch (err) {
     console.error("load_chapter failed:", err);
     editor.value = "";
   }
-  lastCursor = editor.value.length;
-  editor.selectionStart = editor.selectionEnd = lastCursor;
   setSetting("last_chapter_id", String(id));
   renderChapters();
   updateWordcount();
   editor.focus();
 }
 
+async function switchChapter(id) {
+  if (id === currentId) return;
+  await persistCurrent();
+  await applyChapter(id);
+}
+
 async function createChapter() {
   const title = "第" + (chapters.length + 1) + "章";
   try {
+    await persistCurrent();
     const id = await invoke("create_chapter", { title });
     await loadChapters();
-    await switchChapter(id);
+    await applyChapter(id);
   } catch (err) {
     console.error("create_chapter failed:", err);
   }
 }
 
-async function deleteChapter(id) {
-  if (!confirm("删除该章节？")) return;
+async function deleteChapter(id, title) {
+  if (!confirm(`删除「${title || "未命名"}」？`)) return;
   try {
+    if (id !== currentId) await persistCurrent();
     await invoke("delete_chapter", { id });
   } catch (err) {
     console.error("delete_chapter failed:", err);
@@ -333,7 +408,7 @@ async function deleteChapter(id) {
   await loadChapters();
   if (id === currentId) {
     if (chapters.length > 0) {
-      await switchChapter(chapters[0].id);
+      await applyChapter(chapters[0].id);
     } else {
       currentId = null;
       editor.value = "";
@@ -342,24 +417,12 @@ async function deleteChapter(id) {
   }
 }
 
-async function renameChapter(id, oldTitle) {
-  const title = prompt("章节标题", oldTitle);
-  if (title == null || title.trim() === "") return;
-  try {
-    await invoke("rename_chapter", { id, title: title.trim() });
-    await loadChapters();
-  } catch (err) {
-    console.error("rename_chapter failed:", err);
-  }
-}
-
 tocBtn.addEventListener("click", () => {
   sidebar.classList.toggle("hidden");
+  setSetting("sidebar_hidden", sidebar.classList.contains("hidden") ? "1" : "0");
 });
 
 newChapterBtn.addEventListener("click", createChapter);
-
-// ---------- 设置面板开关 ----------
 
 settingsBtn.addEventListener("click", () => {
   settingsPanel.classList.toggle("hidden");
@@ -372,17 +435,8 @@ settingsClose.addEventListener("click", () => {
   settingsPanel.classList.add("hidden");
 });
 
-// ---------- 窗口控制 ----------
-
-minBtn.addEventListener("click", () => {
-  invoke("minimize_window").catch((err) => console.error("minimize:", err));
-});
-
-closeBtn.addEventListener("click", () => {
-  invoke("close_window").catch((err) => console.error("close:", err));
-});
-
-// ---------- 字号 / 行距 / 字距 ----------
+minBtn.addEventListener("click", () => hideToTray("minimize_window"));
+closeBtn.addEventListener("click", () => hideToTray("close_window"));
 
 fontSizeInput.addEventListener("input", () => {
   const v = fontSizeInput.value;
@@ -405,8 +459,6 @@ letterSpacingInput.addEventListener("input", () => {
   setSetting("letter_spacing", v);
 });
 
-// ---------- 颜色 ----------
-
 function applyColor(hex) {
   document.documentElement.style.setProperty("--text-color", hexToRgb(hex));
   fontColorInput.value = hex;
@@ -427,8 +479,6 @@ document.querySelectorAll(".swatch:not(.bg)").forEach((s) => {
   });
 });
 
-// ---------- 背景色 ----------
-
 function applyBg(hex) {
   document.documentElement.style.setProperty("--bg", hex);
   document.querySelectorAll(".swatch.bg").forEach((s) => {
@@ -442,8 +492,6 @@ document.querySelectorAll(".swatch.bg").forEach((s) => {
     setSetting("bg_color", s.dataset.bg);
   });
 });
-
-// ---------- 字体 / 样式 ----------
 
 fontFamilySelect.addEventListener("change", () => {
   const v = fontFamilySelect.value;
@@ -465,8 +513,6 @@ italicBtn.addEventListener("click", () => {
   setSetting("font_italic", italic ? "1" : "0");
 });
 
-// ---------- 目标 ----------
-
 goalInput.addEventListener("change", () => {
   const g = parseInt(goalInput.value, 10);
   if (!isNaN(g) && g > 0) {
@@ -476,19 +522,16 @@ goalInput.addEventListener("change", () => {
   }
 });
 
-// ---------- 导出 ----------
-
 exportBtn.addEventListener("click", async () => {
+  await persistCurrent();
   try {
     const path = await invoke("export_txt");
-    alert("已导出到：\n" + path);
+    gitStatus.textContent = "已导出到桌面：" + path;
   } catch (err) {
     console.error("export failed:", err);
-    alert("导出失败：" + err);
+    gitStatus.textContent = "导出失败：" + err;
   }
 });
-
-// ---------- 统计 ----------
 
 async function loadStats() {
   try {
@@ -509,7 +552,7 @@ async function loadStats() {
       d.textContent = s.date;
       const w = document.createElement("span");
       w.className = "s-words";
-      w.textContent = s.words + " 字";
+      w.textContent = (s.words >= 0 ? "+" : "") + s.words + " 字";
       li.appendChild(d);
       li.appendChild(w);
       statsList.appendChild(li);
@@ -519,18 +562,22 @@ async function loadStats() {
   }
 }
 
-// ---------- Git 同步 ----------
-
 gitSaveBtn.addEventListener("click", async () => {
   const remote = gitRemote.value.trim();
   const token = gitToken.value.trim();
-  if (!remote || !token) {
+  if (!remote) {
+    gitStatus.textContent = "请填写仓库地址";
+    return;
+  }
+  if (!token && !gitHasToken) {
     gitStatus.textContent = "请填写仓库地址和令牌";
     return;
   }
   try {
-    await invoke("set_git_config", { remote, token });
+    await invoke("set_git_config", { remote, token: token || null });
     gitToken.value = "";
+    gitHasToken = gitHasToken || Boolean(token);
+    if (gitHasToken) gitToken.placeholder = "已配置（留空则不修改）";
     gitStatus.textContent = "配置已保存";
   } catch (err) {
     gitStatus.textContent = "保存失败：" + err;
@@ -538,6 +585,7 @@ gitSaveBtn.addEventListener("click", async () => {
 });
 
 gitSyncBtn.addEventListener("click", async () => {
+  await persistCurrent();
   gitStatus.textContent = "同步中…";
   try {
     const msg = await invoke("git_sync");
@@ -551,7 +599,8 @@ async function loadGitConfig() {
   try {
     const cfg = await invoke("get_git_config");
     gitRemote.value = cfg.remote || "";
-    if (cfg.has_token) {
+    gitHasToken = Boolean(cfg.has_token);
+    if (gitHasToken) {
       gitToken.placeholder = "已配置（留空则不修改）";
     }
   } catch (err) {
@@ -559,7 +608,26 @@ async function loadGitConfig() {
   }
 }
 
-// ---------- 启动 ----------
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) persistCurrent();
+});
+
+window.addEventListener("blur", () => {
+  if (dirty) persistCurrent();
+});
+
+setInterval(() => {
+  if (dirty) persistCurrent();
+}, 15000);
+
+listen("hide-requested", () => {
+  persistCurrent();
+}).catch((err) => console.error("listen hide-requested:", err));
+
+listen("quit-requested", async () => {
+  await persistCurrent();
+  await invoke("quit_app");
+}).catch((err) => console.error("listen quit-requested:", err));
 
 async function init() {
   try {
@@ -567,19 +635,17 @@ async function init() {
   } catch (err) {
     console.error("get_goal failed:", err);
   }
+  try {
+    todayWords = await invoke("get_today_words");
+  } catch (err) {
+    todayWords = 0;
+  }
 
-  // 加载章节列表并恢复上次编辑的章节
   await loadChapters();
   const lastId = parseInt(await getSetting("last_chapter_id", "0"), 10);
   const target = chapters.find((c) => c.id === lastId) || chapters[0];
   if (target) {
-    currentId = target.id;
-    try {
-      editor.value = await invoke("load_chapter", { id: currentId });
-    } catch (err) {
-      console.error("load_chapter failed:", err);
-      editor.value = "";
-    }
+    await applyChapter(target.id);
   }
 
   const size = await getSetting("font_size", "18");
@@ -590,7 +656,9 @@ async function init() {
   const family = await getSetting("font_family", DEFAULT_FAMILY);
   const b = await getSetting("font_bold", "0");
   const it = await getSetting("font_italic", "0");
-  const cursorPos = parseInt(await getSetting("cursor_pos", "0"), 10);
+  const alpha = parseFloat(await getSetting("text_alpha", "1"));
+  const sideHidden = await getSetting("sidebar_hidden", "0");
+  const stealthOn = await getSetting("stealth", "0");
 
   fontSizeInput.value = size;
   fontSizeVal.textContent = size + "px";
@@ -618,12 +686,15 @@ async function init() {
   document.documentElement.style.setProperty("--font-style", italic ? "italic" : "normal");
 
   goalInput.value = goal;
-
-  // 断点续写：恢复到上次光标位置
-  const clamped = Math.min(cursorPos || 0, editor.value.length);
-  editor.selectionStart = editor.selectionEnd = clamped;
-
+  textAlpha = Number.isFinite(alpha) ? Math.min(1, Math.max(0.05, alpha)) : 1;
   applyTextAlpha();
+
+  if (sideHidden === "1") sidebar.classList.add("hidden");
+  if (stealthOn === "1") {
+    stealth = false;
+    await toggleStealth();
+  }
+
   updateWordcount();
   loadGitConfig();
   editor.focus();

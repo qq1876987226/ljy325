@@ -455,6 +455,15 @@ select {
   opacity: 0.75;
 }
 
-#wordcount {
+#wordcount,
+#save-state {
   font-variant-numeric: tabular-nums;
+}
+
+.chapter-title[contenteditable="true"] {
+  outline: 1px solid rgba(255, 255, 255, 0.25);
+  border-radius: 2px;
+  padding: 0 2px;
+  user-select: text;
+  cursor: text;
 }
